@@ -904,6 +904,23 @@ void handleIdle() {
   }
 }
 
+void playAgendaRecording() {
+  const int noteNum = agendaPageRecording(agendaShowsEvents, agendaPage);
+  if (noteNum < 0) return;  // e.g. "ALL DONE" page or a task with no recording
+  if (!playNoteRecording(noteNum)) {
+    showError("recording playback failed");
+    delay(1500);
+  }
+  // Presses made during playback were latched by the interrupts; they
+  // belonged to Stop/Pause and must not turn the page afterwards. A Stop
+  // press may still be held: wait for it so it is not read as Next.
+  while (!bothButtonsUp()) delay(5);
+  clearLatchedPresses();
+  resetActivity();
+  agendaShownAt = millis();
+  showTodayAgenda(agendaShowsEvents, agendaPage);
+}
+
 void handleAgenda() {
   if (millis() - agendaShownAt >= 30000UL) {
     returnToReady();
@@ -937,6 +954,12 @@ void handleAgenda() {
       ? classifyPress(BTN_PWR) : PressResult::Released;
     if (press == PressResult::Chord) return;
     resetActivity();
+    // Lower double-tap plays the recording behind this page. A held press
+    // keeps its old meaning and never waits for a second tap.
+    if (press == PressResult::Released && waitForSecondTap(BTN_PWR)) {
+      playAgendaRecording();
+      return;
+    }
     if (agendaShowsEvents && agendaPage + 1 < todayAgendaPageCount(true)) {
       agendaPage++;
       agendaShownAt = millis();

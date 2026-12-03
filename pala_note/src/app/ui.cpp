@@ -5,6 +5,8 @@
 #include "tasks.h"
 #include "task_visibility.h"
 #include "settings.h"
+#include "../../config.h"
+#include "SD_MMC.h"
 
 namespace {
 constexpr int kInset = 14;
@@ -269,9 +271,8 @@ std::vector<String> answerLines(const String& raw) {
   return lines;
 }
 
-String homeDateLabel() {
-  String local = utcToLocalDeviceLabel(currentUtcIso());
-  if (local.length() < 10 || local == "time not set") return uiText("DATUM FEHLT", "DATE NOT SET");
+// Localized three-letter month for 1..12.
+const char* monthLabel(int month) {
   static const UiTranslation months[] = {
     {"JAN","JAN","ENE","GEN","STY","LED","YAN","SIC","JAN","JAN"},
     {"FEB","FEV","FEB","FEB","LUT","UNO","FEV","LYU","FEB","FEV"},
@@ -286,16 +287,20 @@ String homeDateLabel() {
     {"NOV","NOV","NOV","NOV","LIS","LIS","NOY","LYS","NOV","NOV"},
     {"DEC","DEC","DIC","DIC","GRU","PRO","DEK","HRU","DEC","DEZ"}
   };
-  const int month = constrain(local.substring(5, 7).toInt(), 1, 12);
   const String language = palaUiLanguage();
-  const UiTranslation& row = months[month - 1];
-  const char* label = row.en;
-  if (language == "fr") label = row.fr; else if (language == "es") label = row.es;
-  else if (language == "it") label = row.it; else if (language == "pl") label = row.pl;
-  else if (language == "cs") label = row.cs; else if (language == "ru") label = row.ru;
-  else if (language == "uk") label = row.uk; else if (language == "nl") label = row.nl;
-  else if (language == "pt") label = row.pt;
-  return local.substring(8, 10) + " " + label;
+  const UiTranslation& row = months[constrain(month, 1, 12) - 1];
+  if (language == "fr") return row.fr; if (language == "es") return row.es;
+  if (language == "it") return row.it; if (language == "pl") return row.pl;
+  if (language == "cs") return row.cs; if (language == "ru") return row.ru;
+  if (language == "uk") return row.uk; if (language == "nl") return row.nl;
+  if (language == "pt") return row.pt;
+  return row.en;
+}
+
+String homeDateLabel() {
+  String local = utcToLocalDeviceLabel(currentUtcIso());
+  if (local.length() < 10 || local == "time not set") return uiText("DATUM FEHLT", "DATE NOT SET");
+  return local.substring(8, 10) + " " + monthLabel(local.substring(5, 7).toInt());
 }
 
 String greetingLabel() {
@@ -357,13 +362,122 @@ std::vector<BrainTaskRecord> todayAgendaItems(bool events) {
 
 constexpr int kAgendaLinesPerPage = 5;
 
-int agendaPages(const std::vector<BrainTaskRecord>& items) {
-  int pages = 0;
-  for (const BrainTaskRecord& item : items) {
-    const int lines = max(1, static_cast<int>(answerLines(item.text).size()));
-    pages += (lines + kAgendaLinesPerPage - 1) / kAgendaLinesPerPage;
+int agendaItemPages(const BrainTaskRecord& item) {
+  const int lines = max(1, static_cast<int>(answerLines(item.text).size()));
+  return (lines + kAgendaLinesPerPage - 1) / kAgendaLinesPerPage;
+}
+
+bool noteInCatalog(int num) {
+  for (const NoteEntry& note : noteIndex) if (note.num == num) return true;
+  return false;
+}
+
+// Everything the Tasks/Events screens page through. The Tasks list ends with
+// one audio-only page per recording that has no task on screen (recorded
+// offline, not transcribed yet, or nothing actionable in it), newest first,
+// so every recording can be played on the device itself.
+struct AgendaModel {
+  std::vector<BrainTaskRecord> items;
+  std::vector<int> audioOnly;
+  int itemPages = 1;  // includes the single "ALL DONE / NO EVENTS" page
+  int pages() const { return itemPages + static_cast<int>(audioOnly.size()); }
+};
+
+AgendaModel loadAgendaModel(bool events) {
+  AgendaModel model;
+  model.items = todayAgendaItems(events);
+  if (!model.items.empty()) {
+    model.itemPages = 0;
+    for (const BrainTaskRecord& item : model.items) model.itemPages += agendaItemPages(item);
   }
-  return max(1, pages);
+  if (!events) {
+    for (auto it = noteIndex.rbegin(); it != noteIndex.rend(); ++it) {
+      bool shown = false;
+      for (const BrainTaskRecord& item : model.items) {
+        if (item.noteNum == it->num) { shown = true; break; }
+      }
+      if (!shown) model.audioOnly.push_back(it->num);
+    }
+  }
+  return model;
+}
+
+struct AgendaPageRef {
+  int item = -1;       // index into items, or -1
+  int firstLine = 0;   // first wrapped line of that item on this page
+  int audioOnly = -1;  // recording number of an audio-only page, or -1
+};
+
+AgendaPageRef resolveAgendaPage(const AgendaModel& model, int page) {
+  AgendaPageRef ref;
+  if (page >= model.itemPages) {
+    const int index = page - model.itemPages;
+    if (index < static_cast<int>(model.audioOnly.size())) ref.audioOnly = model.audioOnly[index];
+    return ref;
+  }
+  int remaining = page;
+  for (int i = 0; i < static_cast<int>(model.items.size()); i++) {
+    const int itemPages = agendaItemPages(model.items[i]);
+    if (remaining < itemPages) {
+      ref.item = i;
+      ref.firstLine = remaining * kAgendaLinesPerPage;
+      return ref;
+    }
+    remaining -= itemPages;
+  }
+  return ref;
+}
+
+int pageRecording(const AgendaModel& model, const AgendaPageRef& ref) {
+  if (ref.audioOnly >= 0) return ref.audioOnly;
+  if (ref.item < 0) return -1;
+  const int num = model.items[ref.item].noteNum;
+  return num >= 0 && noteInCatalog(num) ? num : -1;
+}
+
+void drawAudioOnlyPage(int num) {
+  labelLeft(kContentTop, uiText("AUFNAHME", "RECORDING"), 1, BLACK, 112);
+  char number[12];
+  snprintf(number, sizeof(number), "#%03d", num % 1000);
+  labelRight(kContentTop, number, 1, BLACK, 58);
+
+  const String when = recordingDateLabel(num);
+  labelLeft(66, when.c_str(), 2, BLACK);
+
+  // Pala's own recordings are 16 kHz mono PCM after a 44-byte header.
+  char path[64];
+  snprintf(path, sizeof(path), "%s/note_%03d.wav", NOTES_DIR, num);
+  uint32_t seconds = 0;
+  File wav = SD_MMC.open(path);
+  if (wav) {
+    if (wav.size() > 44) seconds = (wav.size() - 44) / (SAMPLE_RATE * 2);
+    wav.close();
+  }
+  int moments = 0;
+  bool hasText = false;
+  for (const NoteEntry& note : noteIndex) {
+    if (note.num != num) continue;
+    moments = note.momentCount;
+    hasText = note.hasText;
+    break;
+  }
+  char meta[40];
+  if (moments > 0) {
+    snprintf(meta, sizeof(meta), "%02lu:%02lu  %d %s",
+             static_cast<unsigned long>(seconds / 60), static_cast<unsigned long>(seconds % 60),
+             moments, moments == 1 ? uiText("MOMENT", "MOMENT") : uiText("MOMENTE", "MOMENTS"));
+  } else {
+    snprintf(meta, sizeof(meta), "%02lu:%02lu",
+             static_cast<unsigned long>(seconds / 60), static_cast<unsigned long>(seconds % 60));
+  }
+  labelLeft(98, meta, 1, BLACK);
+
+  if (hasText) {
+    const String preview = notePreviewText(num, 120);
+    drawWrappedText(kInset, 122, kContentWidth, 17, 2, preview, BLACK);
+  } else {
+    labelLeft(124, uiText("NICHT TRANSKRIBIERT", "NOT TRANSCRIBED"), 1, BLACK);
+  }
 }
 }  // namespace
 
@@ -407,49 +521,108 @@ void showIdle(int pendingCount, int batteryPercent) {
 }
 
 int todayAgendaPageCount(bool events) {
-  return agendaPages(todayAgendaItems(events));
+  return loadAgendaModel(events).pages();
+}
+
+int agendaPageRecording(bool events, int page) {
+  const AgendaModel model = loadAgendaModel(events);
+  page = constrain(page, 0, model.pages() - 1);
+  return pageRecording(model, resolveAgendaPage(model, page));
 }
 
 void showTodayAgenda(bool events, int page) {
   clearWhite();
-  const std::vector<BrainTaskRecord> items = todayAgendaItems(events);
-  const int pages = agendaPages(items);
+  const AgendaModel model = loadAgendaModel(events);
+  const std::vector<BrainTaskRecord>& items = model.items;
+  const int pages = model.pages();
   page = constrain(page, 0, pages - 1);
+  const AgendaPageRef ref = resolveAgendaPage(model, page);
   char pageLabel[12];
   snprintf(pageLabel, sizeof(pageLabel), "%d/%d", page + 1, pages);
-  drawHeader(items.empty() ? nullptr : pageLabel, BLACK);
-  labelLeft(kContentTop, events ? uiText("TERMINE", "EVENTS") : uiText("AUFGABEN", "TASKS"), 1, BLACK, 112);
+  drawHeader(pages == 1 && items.empty() ? nullptr : pageLabel, BLACK);
 
-  if (items.empty()) {
-    drawTwoLineHero(events ? uiText("KEINE", "NO") : uiText("NICHTS", "ALL"),
-                    events ? uiText("TERMINE", "EVENTS") : uiText("OFFEN", "DONE"),
-                    76, BLACK);
+  if (ref.audioOnly >= 0) {
+    drawAudioOnlyPage(ref.audioOnly);
   } else {
-    int remaining = page;
-    int selected = 0;
-    int firstLine = 0;
-    std::vector<String> lines;
-    for (int i = 0; i < static_cast<int>(items.size()); i++) {
-      lines = answerLines(items[i].text);
-      const int itemPages = max(1, (static_cast<int>(lines.size()) + kAgendaLinesPerPage - 1) /
-                                       kAgendaLinesPerPage);
-      if (remaining < itemPages) {
-        selected = i;
-        firstLine = remaining * kAgendaLinesPerPage;
-        break;
-      }
-      remaining -= itemPages;
+    labelLeft(kContentTop, events ? uiText("TERMINE", "EVENTS") : uiText("AUFGABEN", "TASKS"), 1, BLACK, 112);
+    if (items.empty()) {
+      drawTwoLineHero(events ? uiText("KEINE", "NO") : uiText("NICHTS", "ALL"),
+                      events ? uiText("TERMINE", "EVENTS") : uiText("OFFEN", "DONE"),
+                      76, BLACK);
+    } else {
+      const BrainTaskRecord& item = items[ref.item];
+      const std::vector<String> lines = answerLines(item.text);
+      const String localDue = utcToLocalDeviceLabel(item.dueUtc);
+      String meta = events && item.datePrecision != "day" && localDue.length() >= 16 ? localDue.substring(11, 16)
+                                                      : String(ref.item + 1);
+      labelRight(kContentTop, meta.c_str(), 1, BLACK, 58);
+      for (int i = 0; i < kAgendaLinesPerPage && ref.firstLine + i < static_cast<int>(lines.size()); i++)
+        drawStr(kInset, 68 + i * 19, lines[ref.firstLine + i].c_str(), 1, BLACK);
     }
-    const String localDue = utcToLocalDeviceLabel(items[selected].dueUtc);
-    String meta = events && items[selected].datePrecision != "day" && localDue.length() >= 16 ? localDue.substring(11, 16)
-                                                    : String(selected + 1);
-    labelRight(kContentTop, meta.c_str(), 1, BLACK, 58);
-    for (int i = 0; i < kAgendaLinesPerPage && firstLine + i < static_cast<int>(lines.size()); i++)
-      drawStr(kInset, 68 + i * 19, lines[firstLine + i].c_str(), 1, BLACK);
   }
-  if (items.empty() || pages == 1) drawFooterCentered(uiText("NOCHMAL: ZURUECK", "AGAIN: BACK"), BLACK);
-  else drawFooter(uiText("WEITER", "NEXT"), uiText("ZURUECK", "BACK"), BLACK);
+
+  if (pageRecording(model, ref) >= 0) {
+    // Left = upper button, right = lower button. Tasks: upper pages, lower
+    // goes back. Events: lower pages, upper goes back. Lower 2x plays.
+    const bool hasNext = page + 1 < pages;
+    const char* back = uiText("ZURUECK", "BACK");
+    const char* next = uiText("WEITER", "NEXT");
+    const char* upper = !events && hasNext ? next : back;
+    const char* lower = events && hasNext ? next : back;
+    const char* play = uiText("2X:HOEREN", "2X:PLAY");
+    String right = String(lower) + " " + play;
+    if (textW(upper, 1) + textW(right.c_str(), 1) + 10 > kContentWidth) right = play;
+    drawFooter(upper, right.c_str(), BLACK);
+  } else if (pages == 1) {
+    drawFooterCentered(uiText("NOCHMAL: ZURUECK", "AGAIN: BACK"), BLACK);
+  } else {
+    drawFooter(uiText("WEITER", "NEXT"), uiText("ZURUECK", "BACK"), BLACK);
+  }
   refresh();
+}
+
+String recordingDateLabel(int num) {
+  const String local = utcToLocalDeviceLabel(noteCreatedUtc(num));
+  if (local.length() < 16 || local == "time not set") {
+    char fallback[12];
+    snprintf(fallback, sizeof(fallback), "#%03d", num % 1000);
+    return fallback;
+  }
+  return local.substring(8, 10) + " " + monthLabel(local.substring(5, 7).toInt()) + " " +
+         local.substring(11, 16);
+}
+
+void showRecordingPlayback(const String& when, uint32_t elapsedMs, uint32_t totalMs,
+                           bool paused, bool full) {
+  clearWhite();
+  drawHeader(paused ? uiText("PAUSE", "PAUSED") : uiText("WIEDERGABE", "PLAYING"), BLACK);
+  labelLeft(kContentTop, when.c_str(), 1, BLACK);
+
+  elapsedMs = min(elapsedMs, totalMs);
+  char timer[12];
+  snprintf(timer, sizeof(timer), "%02lu:%02lu",
+           static_cast<unsigned long>(elapsedMs / 60000UL),
+           static_cast<unsigned long>((elapsedMs / 1000UL) % 60));
+  drawBigStrC(W / 2, 70, 39, timer, BLACK);
+
+  char total[16];
+  snprintf(total, sizeof(total), "/ %02lu:%02lu",
+           static_cast<unsigned long>(totalMs / 60000UL),
+           static_cast<unsigned long>((totalMs / 1000UL) % 60));
+  drawStrC(W / 2, 120, total, 1, BLACK);
+
+  constexpr int barY = 148, barH = 10;
+  strokeRect(kInset, barY, kContentWidth, barH, 1, BLACK);
+  if (totalMs > 0) {
+    const int inner = kContentWidth - 4;
+    const int filled = static_cast<int>(uint64_t(inner) * elapsedMs / totalMs);
+    if (filled > 0) fillRect(kInset + 2, barY + 2, filled, barH - 4, BLACK);
+  }
+
+  drawFooter(uiText("STOPP", "STOP"),
+             paused ? uiText("WEITER", "RESUME") : uiText("PAUSE", "PAUSE"), BLACK);
+  if (full) refresh();
+  else refreshFast();
 }
 
 void showRecording() {

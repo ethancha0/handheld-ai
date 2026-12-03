@@ -81,7 +81,9 @@
 #ifndef PALA_PRIVATE_DIAGNOSTICS
 #define PALA_PRIVATE_DIAGNOSTICS 0
 #endif
-#define LOCAL_TZ_RULE          "CET-1CEST,M3.5.0,M10.5.0/3"
+// US Pacific: PST (UTC-8) / PDT (UTC-7), DST from the 2nd Sunday of March to
+// the 1st Sunday of November at 02:00 local time.
+#define LOCAL_TZ_RULE          "PST8PDT,M3.2.0,M11.1.0"
 #ifndef PALA_NOTE_VERSION
 #define PALA_NOTE_VERSION "2.0.0-rc43"
 #endif

@@ -194,8 +194,18 @@ bool recordQuestion(const char* path, int holdPin) {
   return recordHeldToPath(path, holdPin, false, -1);
 }
 
-bool playWavFile(const char* path) {
-  File f = SD_MMC.open(path);
+namespace {
+struct WavPlaybackInfo {
+  uint16_t channels = 0;
+  uint32_t sampleRate = 0;
+  uint32_t dataOffset = 0;
+  uint32_t dataBytes = 0;
+};
+
+// Opens a 16-bit PCM WAV and leaves the file positioned at the first sample.
+// On failure the file is closed.
+bool openWavForPlayback(const char* path, File& f, WavPlaybackInfo& info) {
+  f = SD_MMC.open(path);
   if (!f) return false;
   if (f.size() <= 44) { f.close(); return false; }
 
@@ -239,6 +249,21 @@ bool playWavFile(const char* path) {
                   static_cast<unsigned long>(dataBytes));
     f.close(); return false;
   }
+  info.channels = channels;
+  info.sampleRate = sampleRate;
+  info.dataOffset = dataOffset;
+  info.dataBytes = dataBytes;
+  return true;
+}
+}  // namespace
+
+bool playWavFile(const char* path) {
+  File f;
+  WavPlaybackInfo wav;
+  if (!openWavForPlayback(path, f, wav)) return false;
+  const uint16_t channels = wav.channels;
+  const uint32_t sampleRate = wav.sampleRate;
+  const uint32_t dataBytes = wav.dataBytes;
   Serial.printf("[Audio] playing %s: %lu bytes, %lu Hz, %u ch\n", path,
                 static_cast<unsigned long>(dataBytes),
                 static_cast<unsigned long>(sampleRate), channels);
@@ -320,5 +345,175 @@ bool playWavFile(const char* path) {
   stopPlayback = false;
   Serial.printf("[Audio] playback complete: %lu output bytes\n",
                 static_cast<unsigned long>(playedBytes));
+  return playbackOk && playedBytes > 0;
+}
+
+// ─── On-device playback of a saved recording ──────────────────────────────
+namespace {
+constexpr uint32_t kPlaybackUiIntervalMs = 5000UL;   // progress redraw cadence
+constexpr uint32_t kPlaybackPauseLimitMs = 120000UL; // auto-stop when left paused
+
+std::atomic<bool> playbackUiBusy{false};
+String playbackUiWhen;
+uint32_t playbackUiElapsedMs = 0;
+uint32_t playbackUiTotalMs = 0;
+bool playbackUiPaused = false;
+
+void playbackUiTask(void*) {
+  // Same reasoning as recordingUiTask: the slow e-paper refresh runs on the
+  // other core so the playback loop keeps feeding I2S without gaps.
+  showRecordingPlayback(playbackUiWhen, playbackUiElapsedMs, playbackUiTotalMs,
+                        playbackUiPaused, false);
+  playbackUiBusy = false;
+  vTaskDelete(nullptr);
+}
+
+// Returns false when a previous refresh is still running; the caller retries.
+bool startPlaybackUi(uint32_t elapsedMs, uint32_t totalMs, bool paused) {
+  if (playbackUiBusy.load()) return false;
+  playbackUiElapsedMs = elapsedMs;
+  playbackUiTotalMs = totalMs;
+  playbackUiPaused = paused;
+  playbackUiBusy = true;
+  if (xTaskCreatePinnedToCore(playbackUiTask, "playback-ui", 4096, nullptr, 1,
+                              nullptr, 0) != pdPASS) {
+    playbackUiBusy = false;
+    Serial.println("[Audio] warning: playback UI task could not be started");
+  }
+  return true;
+}
+
+// A press edge on an armed button, confirmed after a short debounce. The
+// I2S DMA holds ~160 ms of audio, so the 20 ms check cannot cause a gap.
+bool pressedEdge(int pin, bool& armed) {
+  if (digitalRead(pin) == HIGH) { armed = true; return false; }
+  if (!armed) return false;
+  delay(20);
+  if (digitalRead(pin) != LOW) return false;
+  armed = false;
+  return true;
+}
+}  // namespace
+
+bool playNoteRecording(int noteNum) {
+  char path[64];
+  snprintf(path, sizeof(path), "%s/note_%03d.wav", NOTES_DIR, noteNum);
+  File f;
+  WavPlaybackInfo wav;
+  if (!openWavForPlayback(path, f, wav)) {
+    Serial.printf("[Audio] recording %d is not playable\n", noteNum);
+    return false;
+  }
+  const uint32_t bytesPerSecond = wav.sampleRate * wav.channels * sizeof(int16_t);
+  const uint32_t totalMs = static_cast<uint32_t>(uint64_t(wav.dataBytes) * 1000ULL / bytesPerSecond);
+  Serial.printf("[Audio] playing recording %d: %lu ms\n", noteNum,
+                static_cast<unsigned long>(totalMs));
+
+  const int monoBytes = 1024;
+  uint8_t* monoBuf   = (uint8_t*)heap_caps_malloc(monoBytes,     MALLOC_CAP_8BIT);
+  int16_t* stereoBuf = (int16_t*)heap_caps_malloc(monoBytes * 2, MALLOC_CAP_8BIT);
+  if (!monoBuf || !stereoBuf) {
+    if (monoBuf)   heap_caps_free(monoBuf);
+    if (stereoBuf) heap_caps_free(stereoBuf);
+    f.close();
+    return false;
+  }
+
+  // First frame is drawn synchronously, before any audio, with a clean
+  // refresh. Later progress frames use the fast partial waveform.
+  playbackUiWhen = recordingDateLabel(noteNum);
+  showRecordingPlayback(playbackUiWhen, 0, totalMs, false, true);
+
+  audioPlaying = true;
+  stopPlayback = false;
+  palaSoundSetEnabled(false);
+  const uint8_t volume = palaPlaybackVolume();
+  audio_playback_set_vol(volume);
+  delay(25);
+
+  auto writeSilence = [&]() {
+    // Drain queued DMA so the tail is heard and pause/stop does not click.
+    memset(stereoBuf, 0, monoBytes * 2);
+    for (int i = 0; i < 5; ++i) {
+      if (audio_playback_write(stereoBuf, monoBytes * 2) != 0) return false;
+    }
+    return true;
+  };
+
+  uint32_t remaining = wav.dataBytes;
+  uint32_t playedBytes = 0;
+  bool playbackOk = true;
+  bool paused = false;
+  bool uiDirty = false;
+  uint32_t pausedAt = 0;
+  uint32_t lastUiAt = millis();
+  // A button still held from the gesture that started playback must be
+  // released before it can act here.
+  bool upperArmed = digitalRead(BTN_REC) == HIGH;
+  bool lowerArmed = digitalRead(BTN_PWR) == HIGH;
+  PalaPcmResampler resampler;
+
+  while (remaining > 0 && !stopPlayback) {
+    const uint32_t elapsedMs = static_cast<uint32_t>(
+        uint64_t(wav.dataBytes - remaining) * 1000ULL / bytesPerSecond);
+
+    if (pressedEdge(BTN_REC, upperArmed)) { stopPlayback = true; break; }
+    if (pressedEdge(BTN_PWR, lowerArmed)) {
+      paused = !paused;
+      if (paused) {
+        if (!writeSilence()) { playbackOk = false; break; }
+        audio_playback_set_vol(0);
+        pausedAt = millis();
+      } else {
+        audio_playback_set_vol(volume);
+      }
+      uiDirty = true;
+    }
+    if (millis() - lastUiAt >= kPlaybackUiIntervalMs && !paused) uiDirty = true;
+    if (uiDirty && startPlaybackUi(elapsedMs, totalMs, paused)) {
+      uiDirty = false;
+      lastUiAt = millis();
+    }
+
+    if (paused) {
+      if (millis() - pausedAt >= kPlaybackPauseLimitMs) { stopPlayback = true; break; }
+      delay(10);
+      continue;
+    }
+
+    const int readBytes = f.read(monoBuf, min<uint32_t>(monoBytes, remaining));
+    if (readBytes <= 0) { playbackOk = false; break; }
+    remaining -= readBytes;
+    if (!wavFramesValid(readBytes, wav.channels)) { playbackOk = false; break; }
+    const int frames = (readBytes / 2) / wav.channels;
+    const int outputSamples = resampler.convert((int16_t*)monoBuf, frames, wav.channels,
+                                                wav.sampleRate == 24000, stereoBuf);
+    const uint32_t outputBytes = outputSamples * 2 * sizeof(int16_t);
+    if (outputBytes) {
+      const int result = audio_playback_write((void*)stereoBuf, outputBytes);
+      if (result != 0) {
+        Serial.printf("[Audio] codec write failed: %d\n", result);
+        playbackOk = false;
+        break;
+      }
+      playedBytes += outputBytes;
+    }
+  }
+
+  if (playbackOk && !paused && playedBytes) playbackOk = writeSilence();
+  audio_playback_set_vol(0);
+  audio_idle_suspend();
+  palaSoundSetEnabled(true);
+
+  heap_caps_free(monoBuf);
+  heap_caps_free(stereoBuf);
+  f.close();
+  // The caller redraws the screen; never let it race a running refresh.
+  while (playbackUiBusy) delay(1);
+
+  audioPlaying = false;
+  stopPlayback = false;
+  Serial.printf("[Audio] recording %d playback %s\n", noteNum,
+                playbackOk ? "finished" : "failed");
   return playbackOk && playedBytes > 0;
 }
