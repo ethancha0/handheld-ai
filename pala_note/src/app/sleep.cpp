@@ -42,10 +42,9 @@ void enterUltraSleep() {
     resetActivity();
     return;
   }
-  // Keep the last e-paper home screen visible. Refreshing a dedicated sleep
-  // screen would cost power and hide useful information for no benefit.
-  // A small closed lock makes the persistent screen's sleeping state clear.
-  showSleepLocked();
+  // Dedicated sleep screensaver (sleepy chick + date). E-paper keeps it
+  // visible without power for the whole sleep.
+  showUltraSleepScreen();
   // A press during the panel refresh must still cancel sleep safely.
   if (digitalRead(BTN_PWR) == LOW) {
     resetActivity();

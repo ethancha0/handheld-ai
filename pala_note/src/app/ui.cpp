@@ -7,6 +7,7 @@
 #include "settings.h"
 #include "../../config.h"
 #include "SD_MMC.h"
+#include "sleep_image.h"
 
 namespace {
 constexpr int kInset = 14;
@@ -808,10 +809,17 @@ void showSleepLocked() {
   refresh();
 }
 
+// Deep-sleep screensaver: a random picture from the SD card's /sleep folder,
+// with the date in the bottom-right corner. Uses the full (clean) waveform
+// because the image stays on the unpowered panel for hours.
 void showUltraSleepScreen() {
   clearWhite();
-  drawHeader("RESTING", BLACK);
-  drawStrC(W / 2, 76, "PALA", 3, BLACK);
-  drawStrC(W / 2, 123, "PRESS TO WAKE", 1, BLACK);
+  constexpr int dateTop = 176;
+  if (!drawRandomSleepImage(0, 0, W, dateTop - 4)) {
+    drawStatusHero(uiText("SCHLAEFT", "SLEEPING"), 80, BLACK);
+  }
+  const String date = homeDateLabel();
+  if (date != uiText("DATUM FEHLT", "DATE NOT SET"))
+    labelRight(dateTop, date.c_str(), 2, BLACK, 100);
   refreshClean();
 }

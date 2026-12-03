@@ -37,6 +37,7 @@
 #include "record.h"
 #include "viewer_request_policy.h"
 #include "html_escape.h"
+#include "sleep_image.h"
 #include "../../sounds.h"
 
 extern const uint8_t pala_ca_bundle_start[] asm("_binary_certs_pala_ca_bundle_pem_start");
@@ -2032,6 +2033,234 @@ static void handleBrainAsk() {
   transferServer.send(ok ? 200 : 503, "text/html", html);
 }
 
+// ─── Sleep pictures (SD /sleep folder) ─────────────────────────────────────
+namespace {
+constexpr size_t kSleepUploadMaxBytes = 10UL * 1024UL * 1024UL;
+File sleepUploadFile;
+String sleepUploadTemp;
+String sleepUploadFinal;
+String sleepUploadError;
+size_t sleepUploadBytes = 0;
+int sleepUploadCount = 0;
+bool sleepUploadActive = false;
+
+// Basename only, safe characters, picture extension, never hidden.
+String safeSleepName(const String& raw) {
+  String name = raw;
+  const int slash = max(name.lastIndexOf('/'), name.lastIndexOf('\\'));
+  if (slash >= 0) name = name.substring(slash + 1);
+  String out;
+  for (size_t i = 0; i < name.length() && out.length() < 60; i++) {
+    const char c = name[i];
+    if (isalnum(static_cast<unsigned char>(c)) || c == '.' || c == '-' || c == '_') out += c;
+    else if (c == ' ') out += '_';
+  }
+  while (out.startsWith(".")) out.remove(0, 1);
+  String lower = out;
+  lower.toLowerCase();
+  if (!(lower.endsWith(".png") || lower.endsWith(".jpg") || lower.endsWith(".jpeg"))) return "";
+  return out;
+}
+
+void abortSleepUploadFile() {
+  if (sleepUploadFile) sleepUploadFile.close();
+  if (sleepUploadTemp.length()) SD_MMC.remove(sleepUploadTemp);
+  sleepUploadTemp = "";
+}
+}  // namespace
+
+static void handleSleepUploadChunk() {
+  HTTPUpload& up = transferServer.upload();
+  resetActivity();
+  if (!sleepUploadActive) {
+    sleepUploadActive = true;
+    sleepUploadError = "";
+    sleepUploadCount = 0;
+  }
+  if (up.status == UPLOAD_FILE_START) {
+    abortSleepUploadFile();
+    // The write-origin middleware only runs after the body is parsed, so
+    // repeat the check here before anything reaches the card.
+    if (!viewerWriteAllowed(transferServer.hostHeader().c_str(),
+          transferServer.header("Origin").c_str(), transferServer.header("Referer").c_str(),
+          transferServer.header("Sec-Fetch-Site").c_str())) {
+      sleepUploadError = "forbidden";
+      return;
+    }
+    if (!up.filename.length()) return;  // empty file input
+    const String name = safeSleepName(up.filename);
+    if (!name.length()) { sleepUploadError = "type"; return; }
+    if (!SD_MMC.exists(SLEEP_IMAGE_DIR)) SD_MMC.mkdir(SLEEP_IMAGE_DIR);
+    sleepUploadFinal = String(SLEEP_IMAGE_DIR) + "/" + name;
+    sleepUploadTemp = String(SLEEP_IMAGE_DIR) + "/.upload.tmp";
+    SD_MMC.remove(sleepUploadTemp);
+    sleepUploadFile = SD_MMC.open(sleepUploadTemp, FILE_WRITE);
+    sleepUploadBytes = 0;
+    Serial.printf("[Sleep] upload start: %s\n", name.c_str());
+    if (!sleepUploadFile) { sleepUploadError = "storage"; sleepUploadTemp = ""; }
+  } else if (up.status == UPLOAD_FILE_WRITE) {
+    if (!sleepUploadFile) return;
+    sleepUploadBytes += up.currentSize;
+    if ((sleepUploadBytes / 262144) != ((sleepUploadBytes - up.currentSize) / 262144))
+      Serial.printf("[Sleep] upload %u KB\n", static_cast<unsigned>(sleepUploadBytes / 1024));
+    if (sleepUploadBytes > kSleepUploadMaxBytes) {
+      sleepUploadError = "size";
+      abortSleepUploadFile();
+      return;
+    }
+    if (sleepUploadFile.write(up.buf, up.currentSize) != up.currentSize) {
+      sleepUploadError = "storage";
+      abortSleepUploadFile();
+    }
+  } else if (up.status == UPLOAD_FILE_END) {
+    if (!sleepUploadFile) return;
+    sleepUploadFile.close();
+    SD_MMC.remove(sleepUploadFinal);  // same name replaces the old picture
+    if (sleepUploadBytes && SD_MMC.rename(sleepUploadTemp, sleepUploadFinal)) sleepUploadCount++;
+    else { sleepUploadError = "storage"; SD_MMC.remove(sleepUploadTemp); }
+    Serial.printf("[Sleep] upload end: %s, %u bytes\n", sleepUploadFinal.c_str(),
+                  static_cast<unsigned>(sleepUploadBytes));
+    sleepUploadTemp = "";
+  } else if (up.status == UPLOAD_FILE_ABORTED) {
+    sleepUploadError = "aborted";
+    abortSleepUploadFile();
+  }
+}
+
+static void handleSleepUploadDone() {
+  abortSleepUploadFile();
+  String location = "/settings?sleepAdded=" + String(sleepUploadCount);
+  if (sleepUploadError.length()) location += "&sleepError=" + sleepUploadError;
+  Serial.printf("[Sleep] upload request done: %d added, error=%s\n", sleepUploadCount,
+                sleepUploadError.length() ? sleepUploadError.c_str() : "none");
+  sleepUploadActive = false;
+  sleepUploadError = "";
+  sleepUploadCount = 0;
+  transferServer.sendHeader("Location", location + "#sleep");
+  transferServer.send(303);
+}
+
+static void handleSleepDelete() {
+  const String name = safeSleepName(transferServer.arg("name"));
+  if (!name.length() || name != transferServer.arg("name")) {
+    transferServer.send(400, "text/plain", "Invalid picture name");
+    return;
+  }
+  SD_MMC.remove(String(SLEEP_IMAGE_DIR) + "/" + name);
+  transferServer.sendHeader("Location", "/settings#sleep");
+  transferServer.send(303);
+}
+
+static void handleSleepFile() {
+  const String name = safeSleepName(transferServer.arg("name"));
+  if (!name.length() || name != transferServer.arg("name")) {
+    transferServer.send(400, "text/plain", "Invalid picture name");
+    return;
+  }
+  File f = SD_MMC.open(String(SLEEP_IMAGE_DIR) + "/" + name);
+  if (!f) { transferServer.send(404, "text/plain", "Not found"); return; }
+  String lower = name;
+  lower.toLowerCase();
+  transferServer.sendHeader("Cache-Control", "max-age=300");
+  transferServer.streamFile(f, lower.endsWith(".png") ? "image/png" : "image/jpeg");
+  f.close();
+}
+
+static String sleepPicturesCard() {
+  String html = "<section class='card wide' id='sleep'><div class='settingintro'><div><div class='num'>" +
+                String(viewerText("SCHLAFBILDER", "SLEEP PICTURES")) + "</div><h2 class='title'>" +
+                String(viewerText("Zufällig im Ruhemodus.", "Shown at random while asleep.")) + "</h2></div></div>";
+  if (transferServer.hasArg("sleepAdded") && transferServer.arg("sleepAdded").toInt() > 0)
+    html += "<p class='pill ok'>" + transferServer.arg("sleepAdded") + String(viewerText(" hinzugefügt", " added")) + "</p>";
+  if (transferServer.hasArg("sleepError")) {
+    const String e = transferServer.arg("sleepError");
+    const char* msg = e == "type" ? viewerText("Nur PNG- oder JPEG-Dateien.", "Only PNG or JPEG files.")
+                    : e == "size" ? viewerText("Datei zu groß (max. 10 MB).", "File too large (max 10 MB).")
+                    : e == "forbidden" ? viewerText("Bitte den Viewer direkt öffnen.", "Open the viewer directly to upload.")
+                    : viewerText("Upload fehlgeschlagen. SD-Karte prüfen.", "Upload failed. Check the SD card.");
+    html += "<p class='pill missing'>" + String(msg) + "</p>";
+  }
+  html += "<div style='display:flex;flex-wrap:wrap;gap:12px;margin:12px 0'>";
+  int count = 0;
+  File dir = SD_MMC.open(SLEEP_IMAGE_DIR);
+  if (dir && dir.isDirectory()) {
+    for (File entry = dir.openNextFile(); entry; entry = dir.openNextFile()) {
+      String name = entry.name();
+      const bool isDir = entry.isDirectory();
+      entry.close();
+      const int slash = name.lastIndexOf('/');
+      if (slash >= 0) name = name.substring(slash + 1);
+      if (isDir || safeSleepName(name) != name) continue;  // skips hidden/unsupported
+      count++;
+      const String esc = htmlEscape(name);
+      html += "<div style='width:120px;text-align:center'>"
+              "<img src='/sleep/file?name=" + esc + "' loading='lazy' alt='' "
+              "style='width:120px;height:120px;object-fit:contain;background:#fff;border:1px solid #ccc;border-radius:8px'>"
+              "<div class='helper' style='overflow:hidden;text-overflow:ellipsis;white-space:nowrap'>" + esc + "</div>"
+              "<form action='/sleep/delete' method='post' onsubmit=\"return confirm(this.dataset.confirm)\" data-confirm='" +
+              htmlEscape(viewerText("Bild löschen?", "Delete this picture?")) + "'>"
+              "<input type='hidden' name='name' value='" + esc + "'>"
+              "<button class='moment' type='submit'>" + String(viewerText("Löschen", "Delete")) + "</button></form></div>";
+    }
+  }
+  if (dir) dir.close();
+  html += "</div>";
+  if (!count) html += "<p class='text'>" + String(viewerText("Noch keine Bilder.", "No pictures yet.")) + "</p>";
+  html += "<form id='sleepform' action='/sleep/upload' method='post' enctype='multipart/form-data' data-busy='" +
+          htmlEscape(viewerText("Lade hoch", "Uploading")) + "' data-fail='" +
+          htmlEscape(viewerText("Upload fehlgeschlagen. Nochmal versuchen.", "Upload failed. Please try again.")) + "'>"
+          "<div class='field'><label>" + String(viewerText("Bilder hinzufügen", "Add pictures")) + "</label>"
+          "<input type='file' name='pictures' accept='image/*' multiple required></div>"
+          "<p class='helper'>" + String(viewerText(
+            "Bilder werden vor dem Hochladen verkleinert. Darstellung schwarz-weiß; kräftige Linien wirken am besten. Gleicher Name ersetzt das alte Bild.",
+            "Pictures are shrunk in your browser before uploading. Shown in black and white; bold line art looks best. A file with the same name replaces the old one.")) + "</p>"
+          "<p class='helper' id='sleepstatus'></p>"
+          "<div class='savebar'><button class='moment' type='submit'>" + String(viewerText("Hochladen", "Upload")) + "</button></div></form></section>";
+  // Shrink pictures in the browser (the panel is 200x200) so uploads are
+  // ~100 KB instead of multi-MB photos, and show progress. Without JS the
+  // plain multipart form still works.
+  html += R"JS(<script>
+(function(){
+  var form=document.getElementById("sleepform"); if(!form||!window.FormData) return;
+  var status=document.getElementById("sleepstatus"), MAX=400;
+  function shrink(file){
+    return new Promise(function(resolve,reject){
+      var url=URL.createObjectURL(file), img=new Image();
+      img.onload=function(){
+        var s=Math.min(1,MAX/Math.max(img.naturalWidth,img.naturalHeight));
+        var w=Math.max(1,Math.round(img.naturalWidth*s)), h=Math.max(1,Math.round(img.naturalHeight*s));
+        var c=document.createElement("canvas"); c.width=w; c.height=h;
+        var g=c.getContext("2d"); g.fillStyle="#fff"; g.fillRect(0,0,w,h); g.drawImage(img,0,0,w,h);
+        URL.revokeObjectURL(url);
+        c.toBlob(function(b){ b?resolve(b):reject(); },"image/png");
+      };
+      img.onerror=function(){ URL.revokeObjectURL(url); reject(); };
+      img.src=url;
+    });
+  }
+  form.addEventListener("submit",function(e){
+    var files=form.querySelector("input[type=file]").files; if(!files.length) return;
+    e.preventDefault();
+    var button=form.querySelector("button"); button.disabled=true;
+    var data=new FormData(), done=0;
+    status.textContent=form.dataset.busy+"...";
+    var jobs=Array.prototype.map.call(files,function(f){
+      var base=f.name.replace(/\.[^.]*$/,"")||"picture";
+      return shrink(f).then(function(b){ data.append("pictures",b,base+".png"); });
+    });
+    Promise.all(jobs).then(function(){
+      var x=new XMLHttpRequest(); x.open("POST","/sleep/upload");
+      x.upload.onprogress=function(ev){ if(ev.lengthComputable) status.textContent=form.dataset.busy+" "+Math.round(100*ev.loaded/ev.total)+"%"; };
+      x.onload=function(){ location.href=x.responseURL||"/settings#sleep"; };
+      x.onerror=function(){ status.textContent=form.dataset.fail; button.disabled=false; };
+      x.send(data);
+    }).catch(function(){ status.textContent=form.dataset.fail; button.disabled=false; });
+  });
+})();
+</script>)JS";
+  return html;
+}
+
 void handleSettingsPage() {
   const bool de = palaUiLanguage() == "de";
   String speechVoice = palaSpeechVoice();
@@ -2096,6 +2325,7 @@ void handleSettingsPage() {
     html += "<form action='/settings/key/clear' method='post' class='actions'>"
             "<button class='moment' type='submit' onclick=\"return confirm('" + String(viewerText("API-Key vom Gerät entfernen?", "Remove the API key from this device?")) + "')\">" + String(viewerText("API-Key entfernen", "Remove API key")) + "</button></form>";
   }
+  html += sleepPicturesCard();
   html += "<form class='card danger' action='/memories/delete-all' method='post' "
           "onsubmit=\"return confirm(this.dataset.confirm)\" data-confirm='" + htmlEscape(viewerText("Wirklich alle Aufnahmen und Gedanken dauerhaft löschen?", "Permanently delete every recording and memory?")) + "'>"
           "<div class='num'>" + String(viewerText("GEFAHRENBEREICH", "DANGER ZONE")) + "</div><h2 class='title'>" + String(viewerText("Alle Gedanken löschen", "Erase this brain")) + "</h2>"
@@ -2191,6 +2421,9 @@ void setupTransferServer() {
   transferServer.on("/settings/language", HTTP_POST, handleLanguageSave);
   transferServer.on("/settings/wifi/remove", HTTP_POST, handleWifiRemove);
   transferServer.on("/settings/key/clear", HTTP_POST, handleKeyClear);
+  transferServer.on("/sleep/upload", HTTP_POST, handleSleepUploadDone, handleSleepUploadChunk);
+  transferServer.on("/sleep/delete", HTTP_POST, handleSleepDelete);
+  transferServer.on("/sleep/file", HTTP_GET, handleSleepFile);
   transferServer.on("/api/notes", HTTP_GET, handlePortalJson);
   transferServer.on("/export.txt", HTTP_GET, handleExportTxt);
   transferServer.on("/txt",   HTTP_GET, [](){ sendFileByNum("txt", "text/plain", true); });

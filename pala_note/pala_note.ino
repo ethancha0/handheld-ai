@@ -26,6 +26,7 @@ extern "C" {
 #include "src/app/rtc.h"
 #include "src/app/settings.h"
 #include "src/app/sleep.h"
+#include "src/app/sleep_image.h"
 #include "src/app/tasks.h"
 #include "src/app/ui.h"
 
@@ -1184,6 +1185,8 @@ void initializeStorage() {
     while (true) delay(1000);
   }
   if (!SD_MMC.exists(NOTES_DIR)) SD_MMC.mkdir(NOTES_DIR);
+  // Pictures for the deep-sleep screen; add .png/.jpg files here.
+  if (!SD_MMC.exists(SLEEP_IMAGE_DIR)) SD_MMC.mkdir(SLEEP_IMAGE_DIR);
   // Only boot performs the comparatively expensive orphan-WAV recovery scan.
   // Normal reloads read the compact catalog, while search/vector indexes are
   // rebuilt lazily by the first operation that actually needs them.
